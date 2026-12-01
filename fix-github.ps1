@@ -154,47 +154,59 @@ foreach ($server in @('223.5.5.5', '119.29.29.29')) {
 foreach ($address in $candidates) { $addresses.Add($address) }
 $addresses = @($addresses | Select-Object -Unique)
 
-# 3. Probe every candidate over real HTTPS in parallel batches.
-$probed = Probe $addresses
-$healthy = @()
+# A degraded link answers one probe and drops the next: retry in rounds and only
+# give up when nothing answered across every round.
+if (-not $env:GITHUB_PROBE_TIMEOUT) { $env:GITHUB_PROBE_TIMEOUT = '9000' }
+$seen = @{}
+$round1 = Probe $addresses
 foreach ($address in $addresses) {
-  $state = $probed[$address]
-  if (-not $state) { continue }
-  if ($state.ok) {
+  $state = $round1[$address]
+  if ($state -and $state.ok) {
+    $seen[$address] = $state.ms
     Log "probe $address -> http $($state.status) in $($state.ms)ms"
-    $healthy += [pscustomobject]@{ ip = $address; ms = $state.ms; status = $state.status }
   } else {
-    Log "probe $address -> unusable"
+    Log "probe $address -> no answer"
   }
 }
-$healthy = @($healthy | Sort-Object ms)
 
-# 3b. A single success can be one lucky packet: re-probe the fastest few and
-# keep only addresses that answer again. Flapping edges are the usual cause of
-# "the fix ran but the page is still broken".
-$confirmed = @()
-if ($healthy.Count -gt 0) {
-  $shortlist = @($healthy | Select-Object -First 5)
-  $again = Probe @($shortlist | ForEach-Object { $_.ip })
-  foreach ($candidate in $shortlist) {
-    $state = $again[$candidate.ip]
+# Keep only addresses that answer twice; a single hit can be one lucky packet.
+$healthy = @()
+if ($seen.Count -gt 0) {
+  $again = Probe @($seen.Keys)
+  foreach ($address in $seen.Keys) {
+    $state = $again[$address]
     if ($state -and $state.ok) {
-      Log "re-probe $($candidate.ip) -> http $($state.status) in $($state.ms)ms (confirmed)"
-      $confirmed += [pscustomobject]@{ ip = $candidate.ip; ms = $state.ms; status = $state.status }
+      Log "re-probe $address -> http $($state.status) in $($state.ms)ms (confirmed)"
+      $healthy += [pscustomobject]@{ ip = $address; ms = $state.ms; status = $state.status }
     } else {
-      Log "re-probe $($candidate.ip) -> flapped, dropped"
+      Log "re-probe $address -> flapped, kept as a fallback only"
     }
   }
-  $confirmed = @($confirmed | Sort-Object ms)
 }
-$healthy = $confirmed
+
+# Nothing confirmed twice: use whatever a later full round still answers, because
+# during a bad window a single hit is often all the link gives.
+if ($healthy.Count -eq 0) {
+  Log 'no address answered twice; running one more full round'
+  $round3 = Probe $addresses
+  foreach ($address in $addresses) {
+    $state = $round3[$address]
+    if ($state -and $state.ok) {
+      Log "round 3 $address -> http $($state.status) in $($state.ms)ms"
+      $healthy += [pscustomobject]@{ ip = $address; ms = $state.ms; status = $state.status }
+    }
+  }
+  if ($healthy.Count -gt 0) { Log 'using single-hit addresses: the link is unstable right now' }
+}
+
+$healthy = @($healthy | Sort-Object ms)
 
 if ($healthy.Count -gt 0) {
   $best = $healthy[0]
   Log "chosen: $($best.ip) ($($best.ms)ms, http $($best.status))"
 } else {
   $best = $null
-  Log 'chosen: none - every candidate failed HTTPS'
+  Log 'chosen: none - every candidate failed HTTPS in every round'
 }
 
 if ($DryRun) {
@@ -207,14 +219,29 @@ if (-not $isAdmin) { throw 'administrator rights required to rewrite hosts; run 
 
 # 4. Write the pin (or drop it so DNS takes over again).
 if (-not $best) {
+  # Nothing answered at all. Test what the plain DNS path does before deciding.
   Write-Pin ''
+  $dnsTest = Test-BrowserStack 'https://github.com/'
+  Log "no candidate answered; DNS path ok=$($dnsTest.ok) status=$($dnsTest.status) ms=$($dnsTest.ms) err=$($dnsTest.error)"
   Log "hosts length: $((Get-Item $hosts -Force).Length)"
   Log '--- github lines ---'
   Select-String -Path $hosts -Pattern 'github' | ForEach-Object { Log $_.Line }
   Log '--- done ---'
   Get-Content -Path $log | Write-Host
-  Say ''
-  Say 'no usable github.com address right now; pin removed so DNS answers again.'
+
+  if ($dnsTest.ok) {
+    Say ''
+    Say 'no pinned address answered, but plain DNS works; the pin stays removed. Reload the browser page.'
+    exit 0
+  }
+  if ($pinned) {
+    Write-Pin $pinned
+    Say ''
+    Say "every candidate failed; kept the previous pin ($pinned). The link looks down end to end - retry in a few minutes."
+  } else {
+    Say ''
+    Say 'every candidate failed and plain DNS fails too; nothing pinned. Retry in a few minutes.'
+  }
   exit 2
 }
 
